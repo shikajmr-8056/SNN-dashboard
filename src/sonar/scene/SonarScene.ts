@@ -1,9 +1,10 @@
 import * as THREE from "three";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import { azimuthToXZ, lerpAngle } from "../angles";
-import { ACCENT, CATEGORY_META, type WaveProfile } from "../categories";
+import { CATEGORY_META, type WaveProfile } from "../categories";
 import type { HardwareGeometry } from "../hardware";
 import { live, SPECTRUM_BINS } from "../live";
+import { getTheme, type ThemeId } from "../themes";
 import { buildPrototype, type PrototypeModel } from "./prototype";
 import * as sh from "./shaders";
 
@@ -17,18 +18,18 @@ const R_MARKER = 4.45;
 const R_HISTORY = 4.78;
 const R_LABEL = 5.05;
 const RING_RADII = [2.55, 2.9, 3.25] as const;
-const RING_COLORS = [0xff4e42, 0xc2362f, 0xffb3ab] as const;
 const RING_POINTS = 180;
 const BAR_COUNT = 96;
 const BAR_RADIUS = 3.72;
 const HISTORY_MAX = 24;
 const HISTORY_FADE_MS = 9000;
 const SECTOR_SPREAD = (22 * Math.PI) / 180;
-const TARGET = new THREE.Vector3(0, -0.3, 0);
+const TARGET = new THREE.Vector3(0, 0, 0);
+const VIEW_TWEEN_MS = 1000;
 const VIEWS: Record<ViewName, THREE.Vector3> = {
-  perspective: new THREE.Vector3(0, 6.5, 10.3),
-  top: new THREE.Vector3(0, 14.5, 0.02),
-  iso: new THREE.Vector3(7.2, 6.7, 7.2),
+  perspective: new THREE.Vector3(0, 6.8, 10.3),
+  top: new THREE.Vector3(0, 14.5, 0.001),
+  iso: new THREE.Vector3(7.2, 7.0, 7.2),
 };
 const IDLE_SWAY_RAD = 0.05;
 
@@ -48,11 +49,19 @@ function textSprite(text: string, color: string, height: number, opacity: number
   c.height = px + 14;
   if (ctx) {
     ctx.font = font;
-    ctx.fillStyle = color;
+    ctx.fillStyle = "#ffffff";
     ctx.textBaseline = "middle";
     ctx.fillText(text, 8, c.height / 2 + 1);
   }
-  const mat = new THREE.SpriteMaterial({ map: new THREE.CanvasTexture(c), transparent: true, opacity, depthWrite: false, depthTest: false, sizeAttenuation: false });
+  const mat = new THREE.SpriteMaterial({
+    map: new THREE.CanvasTexture(c),
+    color: new THREE.Color(color),
+    transparent: true,
+    opacity,
+    depthWrite: false,
+    depthTest: false,
+    sizeAttenuation: false,
+  });
   const s = new THREE.Sprite(mat);
   s.scale.set((height * w) / c.height, height, 1);
   return s;
@@ -95,18 +104,31 @@ export class SonarScene {
   private eventMix = 0;
   private wavePhase = 0;
   private wave: WaveProfile = CATEGORY_META.silence.wave;
-  private accent = new THREE.Color(ACCENT);
-  private eventColor = new THREE.Color(ACCENT);
-  private targetColor = new THREE.Color(ACCENT);
+  private accent = new THREE.Color();
+  private secondary = new THREE.Color();
+  private glowColor = new THREE.Color();
+  private barColor = new THREE.Color();
+  private targetAccent = new THREE.Color();
+  private targetSecondary = new THREE.Color();
+  private targetGlow = new THREE.Color();
+  private targetBar = new THREE.Color();
+  private eventColor = new THREE.Color();
+  private targetColor = new THREE.Color();
   private tmpColor = new THREE.Color();
 
-  private shellU = { time: { value: 0 }, color: { value: new THREE.Color(ACCENT) }, audioLevel: { value: 0 }, uBass: { value: 0 }, uHigh: { value: 0 } };
-  private glowU = { time: { value: 0 }, color: { value: new THREE.Color(ACCENT) }, audioLevel: { value: 0 } };
+  private shellU = { time: { value: 0 }, color: { value: new THREE.Color() }, audioLevel: { value: 0 }, uBass: { value: 0 }, uHigh: { value: 0 } };
+  private glowU = { time: { value: 0 }, color: { value: new THREE.Color() }, audioLevel: { value: 0 } };
   private particleU = { time: { value: 0 }, uBoost: { value: 1 } };
   private polarU = { uRin: { value: R_IN }, uRout: { value: R_OUT }, uDir: { value: 0 }, uSpread: { value: SECTOR_SPREAD } };
   private fieldU;
   private waveU;
   private shell: THREE.Mesh;
+
+  private micSprites: THREE.Sprite[] = [];
+  private compassMats: THREE.LineBasicMaterial[] = [];
+  private cardinalSprites: THREE.Sprite[] = [];
+  private particleAttr: THREE.BufferAttribute | null = null;
+  private particlePaletteIdx: Uint8Array | null = null;
 
   private rings: { attr: THREE.BufferAttribute; arr: Float32Array; mat: THREE.LineBasicMaterial }[] = [];
   private barArr = new Float32Array(BAR_COUNT * 6);
@@ -122,11 +144,14 @@ export class SonarScene {
   private histGeom = new THREE.BufferGeometry();
   private history: THREE.Points;
 
-  private tween: { from: THREE.Vector3; to: THREE.Vector3; start: number } | null = null;
+  private tween: { from: THREE.Spherical; to: THREE.Spherical; dTheta: number; start: number } | null = null;
+  private tweenSph = new THREE.Spherical();
   private view: ViewName = "perspective";
   private idleMotion = true;
   private interacting = false;
   private sway = 0;
+  private swayPhase = 0;
+  private swayMix = 1;
   private labelInset = 0;
   private proj = new THREE.Vector3();
   private ready = false;
@@ -135,9 +160,23 @@ export class SonarScene {
     private container: HTMLElement,
     private labelEl: HTMLElement | null,
     hw: HardwareGeometry,
+    initialTheme: ThemeId = "red",
   ) {
     // Colours are authored as display values and written straight to the framebuffer.
     THREE.ColorManagement.enabled = false;
+    const theme = getTheme(initialTheme);
+    this.accent.set(theme.scene.primary);
+    this.secondary.set(theme.scene.secondary);
+    this.glowColor.set(theme.scene.glow);
+    this.barColor.set(theme.scene.bar);
+    this.targetAccent.copy(this.accent);
+    this.targetSecondary.copy(this.secondary);
+    this.targetGlow.copy(this.glowColor);
+    this.targetBar.copy(this.barColor);
+    this.eventColor.copy(this.accent);
+    this.targetColor.copy(this.accent);
+    this.shellU.color.value.copy(this.accent);
+    this.glowU.color.value.copy(this.accent);
     this.renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true, powerPreference: "high-performance", stencil: false });
     this.renderer.outputColorSpace = THREE.LinearSRGBColorSpace;
     this.renderer.setClearColor(0x000000, 0);
@@ -159,6 +198,10 @@ export class SonarScene {
     this.controls.addEventListener("start", () => {
       this.interacting = true;
       this.tween = null;
+      this.controls.enableDamping = true;
+      this.swayPhase = 0;
+      this.sway = 0;
+      this.swayMix = 0;
     });
     this.controls.addEventListener("end", () => (this.interacting = false));
 
@@ -167,17 +210,18 @@ export class SonarScene {
     this.specTex.minFilter = THREE.LinearFilter;
     this.specTex.needsUpdate = true;
 
-    this.fieldU = { ...this.polarU, uSpec: { value: this.specTex }, uTime: { value: 0 }, uLevel: { value: 0 }, uDirStrength: { value: 0 }, uBase: { value: new THREE.Color(ACCENT) }, uEvent: { value: this.eventColor } };
+    this.fieldU = { ...this.polarU, uSpec: { value: this.specTex }, uTime: { value: 0 }, uLevel: { value: 0 }, uDirStrength: { value: 0 }, uBase: { value: new THREE.Color(theme.scene.primary) }, uEvent: { value: this.eventColor } };
     this.waveU = { ...this.polarU, uColor: { value: this.eventColor }, uStrength: { value: 0 }, uBands: { value: 3 }, uPhase: { value: 0 }, uSharp: { value: 0.1 }, uGate: { value: 1 }, uWave: { value: 0 }, uImpact: { value: -1 }, uUnc: { value: 0 } };
 
     // --- prototype hologram (rigid) and the audio-reactive shell around it
-    this.proto = buildPrototype(hw, 0xff4e42);
+    this.proto = buildPrototype(hw, this.accent.getHex(), this.glowColor.getHex());
     this.scene.add(this.proto.group);
     hw.mics.forEach((m, i) => {
       const p = this.proto.micPositions[i];
       if (!p) return;
-      const s = textSprite(m.id, "#ffb3ab", 0.02, 0.85);
+      const s = textSprite(m.id, theme.scene.glow, 0.02, 0.85);
       s.position.set(p.x * 1.22, p.y + 0.22, p.z * 1.22);
+      this.micSprites.push(s);
       this.scene.add(s);
     });
 
@@ -206,13 +250,13 @@ export class SonarScene {
     this.scene.add(waves);
 
     // --- frequency rings and radial spectrum bars
-    RING_COLORS.forEach((color) => {
+    [this.accent, this.secondary, this.glowColor].forEach((color) => {
       const arr = new Float32Array(RING_POINTS * 3);
       const attr = new THREE.BufferAttribute(arr, 3);
       attr.setUsage(THREE.DynamicDrawUsage);
       const g = new THREE.BufferGeometry();
       g.setAttribute("position", attr);
-      const mat = new THREE.LineBasicMaterial({ color, transparent: true, opacity: 0.4, blending: THREE.AdditiveBlending, depthWrite: false });
+      const mat = new THREE.LineBasicMaterial({ color: color.getHex(), transparent: true, opacity: 0.4, blending: THREE.AdditiveBlending, depthWrite: false });
       const loop = new THREE.LineLoop(g, mat);
       loop.frustumCulled = false;
       this.scene.add(loop);
@@ -222,12 +266,12 @@ export class SonarScene {
     this.barAttr.setUsage(THREE.DynamicDrawUsage);
     const barGeom = new THREE.BufferGeometry();
     barGeom.setAttribute("position", this.barAttr);
-    this.barMat = new THREE.LineBasicMaterial({ color: 0xff7a45, transparent: true, opacity: 0.7, blending: THREE.AdditiveBlending, depthWrite: false });
+    this.barMat = new THREE.LineBasicMaterial({ color: this.barColor.getHex(), transparent: true, opacity: 0.7, blending: THREE.AdditiveBlending, depthWrite: false });
     const bars = new THREE.LineSegments(barGeom, this.barMat);
     bars.frustumCulled = false;
     this.scene.add(bars);
 
-    this.buildCompass();
+    this.buildCompass(theme.scene.primary);
 
     // --- direction-of-arrival indicator (children lie along -Z = azimuth 0; group yaw = -azimuth)
     const y = FIELD_Y + 0.04;
@@ -261,9 +305,10 @@ export class SonarScene {
   }
 
   /** Fixed angular reference: rings, 5° ticks and the eight bearing labels. */
-  private buildCompass(): void {
-    const mat = new THREE.LineBasicMaterial({ color: 0xff4e42, transparent: true, opacity: 0.22, blending: THREE.AdditiveBlending, depthWrite: false });
-    const strong = new THREE.LineBasicMaterial({ color: 0xff4e42, transparent: true, opacity: 0.5, blending: THREE.AdditiveBlending, depthWrite: false });
+  private buildCompass(primaryHex: string): void {
+    const mat = new THREE.LineBasicMaterial({ color: primaryHex, transparent: true, opacity: 0.22, blending: THREE.AdditiveBlending, depthWrite: false });
+    const strong = new THREE.LineBasicMaterial({ color: primaryHex, transparent: true, opacity: 0.5, blending: THREE.AdditiveBlending, depthWrite: false });
+    this.compassMats.push(mat, strong);
     for (const r of [R_IN, 3.45, R_OUT]) {
       const loop = new THREE.LineLoop(new THREE.BufferGeometry().setFromPoints(new THREE.EllipseCurve(0, 0, r, r).getPoints(160)), r === R_OUT ? strong : mat);
       loop.rotation.x = Math.PI / 2;
@@ -287,9 +332,10 @@ export class SonarScene {
     const names: Record<number, string> = { 0: "000° FRONT", 90: "090° RIGHT", 180: "180° REAR", 270: "270° LEFT" };
     for (let a = 0; a < 360; a += 45) {
       const cardinal = a % 90 === 0;
-      const s = textSprite(names[a] ?? `${String(a).padStart(3, "0")}°`, cardinal ? "#ff4e42" : "#c2b8b2", cardinal ? 0.024 : 0.021, cardinal ? 0.95 : 0.6);
+      const s = textSprite(names[a] ?? `${String(a).padStart(3, "0")}°`, cardinal ? primaryHex : "#c2b8b2", cardinal ? 0.024 : 0.021, cardinal ? 0.95 : 0.6);
       const [x, z] = azimuthToXZ(a);
       s.position.set(x * R_LABEL, FIELD_Y + 0.05, z * R_LABEL);
+      if (cardinal) this.cardinalSprites.push(s);
       this.scene.add(s);
     }
   }
@@ -299,9 +345,12 @@ export class SonarScene {
     const pos = new Float32Array(n * 3);
     const col = new Float32Array(n * 3);
     const size = new Float32Array(n).fill(0.05);
-    const palette = [new THREE.Color(0xff4e42), new THREE.Color(0xc2362f), new THREE.Color(0xffb3ab)];
+    const paletteIdx = new Uint8Array(n);
+    const palette = [this.accent, this.secondary, this.glowColor];
     for (let i = 0; i < n; i++) {
-      const c = palette[Math.floor(Math.random() * 3)] ?? this.accent;
+      const idx = Math.floor(Math.random() * 3);
+      paletteIdx[i] = idx;
+      const c = palette[idx] ?? this.accent;
       for (let k = 0; k < 3; k++) pos[i * 3 + k] = (Math.random() - 0.5) * 100;
       col[i * 3] = c.r;
       col[i * 3 + 1] = c.g;
@@ -309,15 +358,43 @@ export class SonarScene {
     }
     const g = new THREE.BufferGeometry();
     g.setAttribute("position", new THREE.BufferAttribute(pos, 3));
-    g.setAttribute("color", new THREE.BufferAttribute(col, 3));
+    this.particleAttr = new THREE.BufferAttribute(col, 3);
+    this.particlePaletteIdx = paletteIdx;
+    g.setAttribute("color", this.particleAttr);
     g.setAttribute("size", new THREE.BufferAttribute(size, 1));
     this.scene.add(new THREE.Points(g, new THREE.ShaderMaterial({ uniforms: this.particleU, vertexShader: sh.particleVert, fragmentShader: sh.particleFrag, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, vertexColors: true })));
   }
 
+  setTheme(themeId: ThemeId): void {
+    const theme = getTheme(themeId);
+    this.targetAccent.set(theme.scene.primary);
+    this.targetSecondary.set(theme.scene.secondary);
+    this.targetGlow.set(theme.scene.glow);
+    this.targetBar.set(theme.scene.bar);
+    if (this.particleAttr && this.particlePaletteIdx) {
+      const palette = [this.targetAccent, this.targetSecondary, this.targetGlow];
+      const arr = this.particleAttr.array as Float32Array;
+      for (let i = 0; i < this.particlePaletteIdx.length; i++) {
+        const c = palette[this.particlePaletteIdx[i] ?? 0] ?? this.targetAccent;
+        arr[i * 3] = c.r;
+        arr[i * 3 + 1] = c.g;
+        arr[i * 3 + 2] = c.b;
+      }
+      this.particleAttr.needsUpdate = true;
+    }
+  }
+
   setView(view: ViewName): void {
     this.view = view;
+    this.swayPhase = 0;
     this.sway = 0;
-    this.tween = { from: this.camera.position.clone(), to: VIEWS[view].clone(), start: performance.now() };
+    this.swayMix = 0;
+    this.controls.enableDamping = false;
+    this.controls.update();
+    const from = new THREE.Spherical().setFromVector3(this.camera.position.clone().sub(TARGET));
+    const to = new THREE.Spherical().setFromVector3(VIEWS[view].clone().sub(TARGET));
+    const dTheta = Math.atan2(Math.sin(to.theta - from.theta), Math.cos(to.theta - from.theta));
+    this.tween = { from, to, dTheta, start: performance.now() };
   }
   setIdleMotion(on: boolean): void {
     this.idleMotion = on;
@@ -362,6 +439,25 @@ export class SonarScene {
     this.specTex.needsUpdate = true;
     const level = this.level;
 
+    // --- theme color smoothing
+    const tk = damp(8, dt);
+    this.accent.lerp(this.targetAccent, tk);
+    this.secondary.lerp(this.targetSecondary, tk);
+    this.glowColor.lerp(this.targetGlow, tk);
+    this.barColor.lerp(this.targetBar, tk);
+    this.fieldU.uBase.value.copy(this.accent);
+    this.proto.line.color.copy(this.accent);
+    this.proto.fill.color.copy(this.accent);
+    this.proto.dim.color.copy(this.glowColor);
+    for (const pm of this.proto.pointsMats) pm.color.copy(this.accent);
+    for (const s of this.micSprites) s.material.color.copy(this.glowColor);
+    for (const m of this.compassMats) m.color.copy(this.accent);
+    for (const s of this.cardinalSprites) s.material.color.copy(this.accent);
+    this.rings[0]?.mat.color.copy(this.accent);
+    this.rings[1]?.mat.color.copy(this.secondary);
+    this.rings[2]?.mat.color.copy(this.glowColor);
+    this.barMat.color.copy(this.barColor);
+
     // --- event + direction state
     const cat = live.category;
     const active = cat !== null && cat !== "silence";
@@ -369,6 +465,8 @@ export class SonarScene {
       const meta = CATEGORY_META[cat];
       this.wave = meta.wave;
       this.targetColor.set(meta.color);
+    } else {
+      this.targetColor.copy(this.targetAccent);
     }
     this.eventMix += ((active ? 1 : 0) - this.eventMix) * damp(4, dt);
     this.eventColor.lerp(this.targetColor, damp(8, dt));
@@ -479,15 +577,30 @@ export class SonarScene {
     }
 
     // --- camera
+    const shouldSway = this.idleMotion && !this.interacting && !this.tween && this.view !== "top";
+    this.swayMix += ((shouldSway ? 1 : 0) - this.swayMix) * damp(3.5, dt);
+
     if (this.tween) {
-      const p = Math.min(1, (now - this.tween.start) / 900);
-      const e = p * p * (3 - 2 * p);
-      this.camera.position.lerpVectors(this.tween.from, this.tween.to, e);
-      if (p >= 1) this.tween = null;
-    } else if (this.idleMotion && !this.interacting && this.view !== "top") {
+      const p = Math.min(1, (now - this.tween.start) / VIEW_TWEEN_MS);
+      const e = p * p * p * (p * (p * 6 - 15) + 10);
+      const { from, dTheta, to } = this.tween;
+      this.tweenSph.set(
+        THREE.MathUtils.lerp(from.radius, to.radius, e),
+        THREE.MathUtils.lerp(from.phi, to.phi, e),
+        from.theta + dTheta * e,
+      );
+      this.camera.position.setFromSpherical(this.tweenSph).add(TARGET);
+      if (p >= 1) {
+        this.tween = null;
+        this.controls.enableDamping = true;
+        this.swayPhase = 0;
+        this.sway = 0;
+      }
+    } else if (!this.interacting && this.view !== "top" && this.swayMix > 0.001) {
       // A few degrees of sway for depth. Never a continuous spin, and never in the top-down
       // monitoring view, so bearings on screen stay where they are.
-      const next = Math.sin(t * 0.25) * IDLE_SWAY_RAD;
+      if (shouldSway) this.swayPhase += dt * 0.25;
+      const next = Math.sin(this.swayPhase) * IDLE_SWAY_RAD * this.swayMix;
       const d = next - this.sway;
       this.sway = next;
       const p = this.camera.position;
@@ -521,9 +634,11 @@ export class SonarScene {
     this.proj.project(this.camera);
     const w = this.container.clientWidth;
     const h = this.container.clientHeight;
+    const vh = this.container.parentElement?.clientHeight || h;
+    const top = this.container.offsetTop;
     const lw = el.offsetWidth;
     const x = Math.min(w - this.labelInset - lw - 12, Math.max(this.labelInset + 12, (this.proj.x * 0.5 + 0.5) * w + 14));
-    const y = Math.min(h - el.offsetHeight - 70, Math.max(70, (-this.proj.y * 0.5 + 0.5) * h - el.offsetHeight));
+    const y = Math.min(vh - el.offsetHeight - 70, Math.max(70, top + (-this.proj.y * 0.5 + 0.5) * h - el.offsetHeight));
     el.style.transform = `translate(${x.toFixed(1)}px, ${y.toFixed(1)}px)`;
     el.style.opacity = this.proj.z < 1 ? "1" : "0";
   }
@@ -548,4 +663,8 @@ export class SonarScene {
     this.renderer.domElement.remove();
     delete this.container.dataset["sceneReady"];
   }
+}
+
+if (import.meta.hot) {
+  import.meta.hot.accept(() => window.location.reload());
 }

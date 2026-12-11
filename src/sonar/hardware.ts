@@ -9,6 +9,8 @@ export interface HardwareGeometry {
   illustrative: boolean;
   /** Millimetres per scene unit. */
   mmPerUnit: number;
+  /** Default clockwise yaw (degrees, seen from above) applied to the board in all views. */
+  rotationDeg?: number;
   board: { width: number; depth: number; thickness: number };
   pico: { x: number; z: number };
   mics: { id: string; x: number; z: number }[];
@@ -16,7 +18,8 @@ export interface HardwareGeometry {
 
 export const DEFAULT_HARDWARE: HardwareGeometry = {
   illustrative: true,
-  mmPerUnit: 40,
+  mmPerUnit: 32,
+  rotationDeg: 90,
   board: { width: 90, depth: 70, thickness: 1.6 },
   pico: { x: 0, z: 0 },
   mics: [
@@ -26,3 +29,12 @@ export const DEFAULT_HARDWARE: HardwareGeometry = {
     { id: "M4", x: -34, z: 25 },
   ],
 };
+
+/** Rotates local (x, z) coordinates clockwise by `deg` degrees when seen from above (+Y up). */
+export function rotateXZ(x: number, z: number, deg = 0): [number, number] {
+  if (deg === 0) return [x, z];
+  const r = (deg * Math.PI) / 180;
+  const c = Math.cos(r);
+  const s = Math.sin(r);
+  return [x * c - z * s, x * s + z * c];
+}

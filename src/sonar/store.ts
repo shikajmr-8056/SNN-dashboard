@@ -1,10 +1,11 @@
 import { useSyncExternalStore } from "react";
-import { applyDetection, DEFAULT_RULES, EMPTY_TRACKER, type AlertRules, type Tracker } from "./alerts";
+import { applyDetection, DEFAULT_RULES, EMPTY_TRACKER, type Alert, type AlertRules, type Tracker } from "./alerts";
 import { applyFrontOffset, directionLabel, formatAzimuth } from "./angles";
 import { CATEGORY_META } from "./categories";
 import { TRANSPORTS, type DataSource, type LinkPhase } from "./link";
 import { live, resetLive, MAX_MICS } from "./live";
 import { SimulatorSource } from "./simulator";
+import { isThemeId, type ThemeId } from "./themes";
 import { backendMessage, type Category, type Detection } from "./types";
 
 export type LinkState = "offline" | "connecting" | "live" | "sim";
@@ -12,6 +13,8 @@ export type LinkState = "offline" | "connecting" | "live" | "sim";
 export interface Settings {
   transport: string;
   address: string;
+  serialBaud: number;
+  micDeviceId: string;
   /** Degrees added to backend azimuths so 0° matches the physical front. */
   frontOffset: number;
   sensitivity: number;
@@ -21,6 +24,7 @@ export interface Settings {
   staleSec: number;
   idleMotion: boolean;
   showHistory: boolean;
+  theme: ThemeId;
   rules: AlertRules;
 }
 
@@ -47,6 +51,10 @@ export interface TermLine {
   kind: "sys" | "cmd" | "evt";
 }
 
+export type DetailModal =
+  | { kind: "live"; detection: Detection; alertId: string | null }
+  | { kind: "alert"; alert: Alert };
+
 export interface SonarState {
   link: LinkState;
   linkDetail: string;
@@ -59,11 +67,14 @@ export interface SonarState {
   settings: Settings;
   panelsHidden: boolean;
   detailId: string | null;
+  detailModal: DetailModal | null;
 }
 
 const DEFAULT_SETTINGS: Settings = {
   transport: "websocket",
   address: "ws://localhost:8765",
+  serialBaud: 115200,
+  micDeviceId: "",
   frontOffset: 0,
   sensitivity: 1,
   unknownBelow: 0,
@@ -71,6 +82,7 @@ const DEFAULT_SETTINGS: Settings = {
   staleSec: 2,
   idleMotion: true,
   showHistory: true,
+  theme: "red",
   rules: DEFAULT_RULES,
 };
 
@@ -86,6 +98,7 @@ let state: SonarState = {
   settings: DEFAULT_SETTINGS,
   panelsHidden: false,
   detailId: null,
+  detailModal: null,
 };
 
 const listeners = new Set<() => void>();
@@ -288,10 +301,15 @@ function open(next: DataSource, mode: "live" | "sim", name: string): void {
         log(mode === "sim" ? "SIMULATION RUNNING. SYNTHETIC DATA - NOT FROM HARDWARE." : "DATA LINK ESTABLISHED. AWAITING BACKEND FRAMES.");
       } else if (phase === "connecting") {
         set({ link: "connecting", linkDetail: "" });
-      } else {
+      } else if (phase === "retrying") {
         if (state.link === "live") log("DATA LINK LOST.");
         clearSignal();
-        set({ link: "connecting", linkDetail: detail ?? "" });
+        set({ link: "connecting", linkDetail: detail ?? "RETRYING" });
+      } else {
+        source = null;
+        clearSignal();
+        set({ link: "offline", linkDetail: "" });
+        log(detail || "DATA LINK CLOSED.");
       }
     },
   });
@@ -301,7 +319,19 @@ export function connect(): void {
   const s = state.settings;
   const t = TRANSPORTS.find((x) => x.id === s.transport) ?? TRANSPORTS[0];
   if (!t) return;
-  open(t.create(s.address), "live", `${t.label} ${s.address}`);
+  const target =
+    t.id === "serial"
+      ? String(s.serialBaud)
+      : t.id === "mic"
+        ? s.micDeviceId
+        : s.address;
+  const label =
+    t.id === "serial"
+      ? `${t.label} ${s.serialBaud}`
+      : t.id === "mic"
+        ? `${t.label}${s.micDeviceId ? "" : " DEFAULT"}`
+        : `${t.label} ${s.address}`;
+  open(t.create(target), "live", label);
 }
 export function startSimulation(): void {
   open(new SimulatorSource(), "sim", "SIMULATOR");
@@ -320,10 +350,23 @@ export function dismissAlert(id: string): void {
   patchAlert(id, { dismissed: true });
 }
 export function clearAlerts(): void {
-  set({ tracker: { ...state.tracker, alerts: [], currentId: null }, detailId: null });
+  set({ tracker: { ...state.tracker, alerts: [], currentId: null }, detailId: null, detailModal: null });
+}
+export function clearHistory(): void {
+  live.history = [];
+  set({ tracker: { ...state.tracker, alerts: [], currentId: null }, detailId: null, detailModal: null });
+  log("HISTORY CLEARED.", "cmd");
 }
 export const setPanelsHidden = (panelsHidden: boolean): void => set({ panelsHidden });
 export const setDetailId = (detailId: string | null): void => set({ detailId });
+export function openLiveDetails(): void {
+  if (!state.detection || state.detection.category === "silence") return;
+  set({ detailModal: { kind: "live", detection: state.detection, alertId: state.tracker.currentId } });
+}
+export function openAlertDetails(alert: Alert): void {
+  set({ detailModal: { kind: "alert", alert } });
+}
+export const closeDetailModal = (): void => set({ detailModal: null });
 
 // ---- lifecycle ------------------------------------------------------------------------------
 
@@ -338,6 +381,7 @@ export function initStore(): void {
         settings: {
           ...DEFAULT_SETTINGS,
           ...p,
+          theme: isThemeId(p.theme) ? p.theme : DEFAULT_SETTINGS.theme,
           rules: { ...DEFAULT_RULES, ...p.rules, base: { ...DEFAULT_RULES.base, ...p.rules?.base }, critical: { ...DEFAULT_RULES.critical, ...p.rules?.critical } },
         },
       });

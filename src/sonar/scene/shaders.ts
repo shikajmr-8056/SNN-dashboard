@@ -55,7 +55,7 @@ float snoise(vec3 v) {
 /** Wireframe shell around the prototype. Deforms with the signal; the board inside never does. */
 export const shellVert = /* glsl */ `
 uniform float time; uniform float audioLevel; uniform float uBass; uniform float uHigh;
-varying vec3 vNormal; varying vec3 vPosition;
+varying vec3 vNormal; varying vec3 vViewPos;
 ${SNOISE}
 void main() {
   vNormal = normalize(normalMatrix * normal);
@@ -65,15 +65,16 @@ void main() {
   float noise = snoise(vec3(position.x * 0.5, position.y * 0.5, position.z * 0.5 + slowTime));
   pos += normal * noise * 0.2 * (0.3 + audioLevel * 1.4 + uBass * 0.8);
   pos += normal * snoise(position * 2.6 + vec3(0.0, time * 1.4, 0.0)) * 0.09 * uHigh;
-  vPosition = pos;
-  gl_Position = projectionMatrix * modelViewMatrix * vec4(pos, 1.0);
+  vec4 mvPos = modelViewMatrix * vec4(pos, 1.0);
+  vViewPos = -mvPos.xyz;
+  gl_Position = projectionMatrix * mvPos;
 }`;
 export const shellFrag = /* glsl */ `
 uniform float time; uniform vec3 color; uniform float audioLevel;
-varying vec3 vNormal; varying vec3 vPosition;
+varying vec3 vNormal; varying vec3 vViewPos;
 void main() {
-  vec3 viewDirection = normalize(cameraPosition - vPosition);
-  float fresnel = 1.0 - max(0.0, dot(viewDirection, vNormal));
+  vec3 viewDirection = normalize(vViewPos);
+  float fresnel = 1.0 - max(0.0, dot(viewDirection, normalize(vNormal)));
   fresnel = pow(fresnel, 2.0 + audioLevel * 2.0);
   float pulse = 0.8 + 0.2 * sin(time * 2.0);
   vec3 finalColor = color * fresnel * pulse * (1.0 + audioLevel * 0.8);
@@ -82,19 +83,21 @@ void main() {
 }`;
 
 export const glowVert = /* glsl */ `
-varying vec3 vNormal; varying vec3 vPosition; uniform float audioLevel;
+varying vec3 vNormal; varying vec3 vViewPos; uniform float audioLevel;
 void main() {
   vNormal = normalize(normalMatrix * normal);
-  vPosition = position * (1.0 + audioLevel * 0.2);
-  gl_Position = projectionMatrix * modelViewMatrix * vec4(vPosition, 1.0);
+  vec3 pos = position * (1.0 + audioLevel * 0.2);
+  vec4 mvPos = modelViewMatrix * vec4(pos, 1.0);
+  vViewPos = -mvPos.xyz;
+  gl_Position = projectionMatrix * mvPos;
 }`;
 export const glowFrag = /* glsl */ `
-varying vec3 vNormal; varying vec3 vPosition;
+varying vec3 vNormal; varying vec3 vViewPos;
 uniform vec3 color; uniform float time; uniform float audioLevel;
 void main() {
-  vec3 viewDirection = normalize(cameraPosition - vPosition);
+  vec3 viewDirection = normalize(vViewPos);
   // Back faces: abs() keeps this a rim halo instead of a filled disc that would hide the prototype.
-  float fresnel = 1.0 - abs(dot(viewDirection, vNormal));
+  float fresnel = 1.0 - abs(dot(viewDirection, normalize(vNormal)));
   fresnel = pow(fresnel, 2.2 + audioLevel * 1.5);
   float pulse = 0.5 + 0.5 * sin(time * 2.0);
   float audioFactor = 1.0 + audioLevel * 1.6;

@@ -5,8 +5,8 @@ import { CATEGORY_META } from "@/sonar/categories";
 import { DEFAULT_HARDWARE } from "@/sonar/hardware";
 import { TRANSPORTS } from "@/sonar/link";
 import {
-  acknowledgeAlert, clearAlerts, connect, disconnect, dismissAlert, setDetailId, setPanelsHidden,
-  startSimulation, updateRules, updateSettings, useSonar,
+  acknowledgeAlert, clearHistory, closeDetailModal, connect, disconnect, dismissAlert, openAlertDetails,
+  setDetailId, startSimulation, updateRules, updateSettings, useSonar,
 } from "@/sonar/store";
 import { EVENT_CATEGORIES, type EventCategory, type Severity } from "@/sonar/types";
 import { MicMeters, Spectrum, Waveform } from "./Signal";
@@ -59,8 +59,6 @@ function Slider({ label, value, display, min, max, step, onChange }: {
 export function EventPanel() {
   const det = useSonar((s) => s.detection);
   const link = useSonar((s) => s.link);
-  const lowLocAt = useSonar((s) => s.settings.lowLocThreshold);
-  const current = useSonar((s) => s.tracker.alerts.find((a) => a.id === s.tracker.currentId));
 
   if (!det) {
     return (
@@ -74,10 +72,9 @@ export function EventPanel() {
   }
   const meta = CATEGORY_META[det.category];
   const silent = det.category === "silence";
-  const lowLoc = det.locQuality !== null && det.locQuality < lowLocAt;
   return (
     <Panel title="ACOUSTIC EVENT INTELLIGENCE" right="●">
-      <div style={evt(meta.color)}>
+      <div style={evt(silent ? "var(--primary)" : meta.color)}>
         <div className="headline">
           {meta.headline}
           {meta.note && <span className="muted"> — {meta.note}</span>}
@@ -86,50 +83,118 @@ export function EventPanel() {
           <div style={{ width: det.confidence === null || silent ? "0%" : pct(det.confidence) }} />
         </div>
       </div>
-      <Row label="EVENT CLASS:" value={meta.label + (det.thresholded ? " (BELOW THRESHOLD)" : "")} />
-      {!silent && (
-        <>
-          <Row label="CONFIDENCE:" value={det.confidence === null ? "NOT REPORTED" : pct(det.confidence)} />
-          {det.azimuth === null ? (
-            <Row label="AZIMUTH:" value={<span className="hi">DIRECTION UNAVAILABLE</span>} />
-          ) : (
-            <>
-              <Row label="AZIMUTH:" value={formatAzimuth(det.azimuth)} />
-              <Row label="DIRECTION:" value={directionLabel(det.azimuth)} />
-              {det.uncertainty !== null && <Row label="UNCERTAINTY:" value={`±${Math.round(det.uncertainty)}°`} />}
-              {det.locQuality !== null && <Row label="LOC. QUALITY:" value={pct(det.locQuality)} />}
-            </>
-          )}
-          {current && <Row label="DURATION:" value={secs(current.durationMs)} />}
-          {det.intensityDb !== null && <Row label="INTENSITY:" value={`${det.intensityDb.toFixed(1)} DBFS`} />}
-          {det.spikeRate !== null && <Row label="SNN SPIKE RATE:" value={`${det.spikeRate.toFixed(1)} HZ`} />}
-          {lowLoc && det.azimuth !== null && <p className="note hi">LOW LOCALIZATION CONFIDENCE</p>}
-        </>
-      )}
+      <Row label="SOUND:" value={meta.label + (det.thresholded ? " (BELOW THRESHOLD)" : "")} />
     </Panel>
   );
 }
 
 // ---- lower left: link, calibration, terminal -------------------------------------------------
 
+const SERIAL_BAUDS = [9600, 19200, 38400, 57600, 115200, 230400, 460800, 921600] as const;
+
+interface MicOption {
+  deviceId: string;
+  label: string;
+}
+
 export function HardwarePanel() {
   const link = useSonar((s) => s.link);
   const detail = useSonar((s) => s.linkDetail);
   const status = useSonar((s) => s.status);
   const st = useSonar((s) => s.settings);
+  const [mics, setMics] = useState<MicOption[]>([]);
   const transport = TRANSPORTS.find((t) => t.id === st.transport) ?? TRANSPORTS[0];
   const linkText = { offline: "OFFLINE", connecting: detail ? `CONNECTING (${detail})` : "CONNECTING", live: "LINK OPEN", sim: "SIMULATION" }[link];
+
+  const refreshMics = async (askPermission = false) => {
+    const md = navigator.mediaDevices;
+    if (!md?.enumerateDevices) return;
+    try {
+      let list = await md.enumerateDevices();
+      const inputs = list.filter((d) => d.kind === "audioinput");
+      if (askPermission && inputs.every((d) => !d.label) && md.getUserMedia) {
+        const stream = await md.getUserMedia({ audio: true });
+        stream.getTracks().forEach((t) => t.stop());
+        list = await md.enumerateDevices();
+      }
+      setMics(
+        list
+          .filter((d) => d.kind === "audioinput" && d.deviceId)
+          .map((d, i) => ({ deviceId: d.deviceId, label: d.label || `MICROPHONE ${i + 1}` })),
+      );
+    } catch {
+      /* permission denied or devices unavailable */
+    }
+  };
+
+  useEffect(() => {
+    if (st.transport !== "mic") return;
+    void refreshMics();
+    const md = navigator.mediaDevices;
+    if (!md?.addEventListener) return;
+    const onChange = () => void refreshMics();
+    md.addEventListener("devicechange", onChange);
+    return () => md.removeEventListener("devicechange", onChange);
+  }, [st.transport, link]);
+
+  const selectTransport = (id: string) => {
+    if (id === st.transport) return;
+    if (link !== "offline") disconnect();
+    updateSettings({ transport: id });
+  };
+
   return (
     <Panel title="HARDWARE LINK" right={link === "live" ? "●" : link === "sim" ? "◐" : "○"}>
       <Row label="STATE:" value={<span className={link === "offline" ? "muted" : "hi"}>{linkText}</span>} />
       {TRANSPORTS.length > 1 && (
         <div className="chips">
           {TRANSPORTS.map((t) => (
-            <button type="button" key={t.id} className={`chip ${t.id === st.transport ? "on" : ""}`} onClick={() => updateSettings({ transport: t.id })}>{t.label}</button>
+            <button type="button" key={t.id} className={`chip ${t.id === st.transport ? "on" : ""}`} onClick={() => selectTransport(t.id)}>{t.label}</button>
           ))}
         </div>
       )}
-      <input className="field" aria-label="Backend address" spellCheck={false} placeholder={transport?.addressHint} value={st.address} onChange={(e) => updateSettings({ address: e.target.value })} />
+      {st.transport === "serial" ? (
+        <>
+          <select
+            className="field"
+            aria-label="USB serial baud rate"
+            value={st.serialBaud}
+            onChange={(e) => updateSettings({ serialBaud: Number(e.target.value) })}
+          >
+            {SERIAL_BAUDS.map((b) => (
+              <option key={b} value={b}>USB BAUD: {b}</option>
+            ))}
+          </select>
+          <p className="note" style={{ marginBottom: "0.45rem" }}>
+            CONNECT OPENS YOUR USB PORT PICKER (CHROME/EDGE) FOR PICO OR USB-UART.
+          </p>
+        </>
+      ) : st.transport === "mic" ? (
+        <>
+          <div className="field-row">
+            <select
+              className="field"
+              aria-label="Microphone device"
+              value={st.micDeviceId}
+              onChange={(e) => {
+                updateSettings({ micDeviceId: e.target.value });
+                if (link === "live") connect();
+              }}
+            >
+              <option value="">SYSTEM DEFAULT MICROPHONE</option>
+              {mics.map((m) => (
+                <option key={m.deviceId} value={m.deviceId}>{m.label}</option>
+              ))}
+            </select>
+            <button type="button" className="btn field-btn" onClick={() => void refreshMics(true)}>SCAN</button>
+          </div>
+          <p className="note" style={{ marginBottom: "0.45rem" }}>
+            SELECT LAPTOP OR USB MICROPHONE FOR LIVE AUDIO TELEMETRY.
+          </p>
+        </>
+      ) : (
+        <input className="field" aria-label="Backend address" spellCheck={false} placeholder={transport?.addressHint} value={st.address} onChange={(e) => updateSettings({ address: e.target.value })} />
+      )}
       <div className="btn-row" style={{ marginBottom: "0.65rem" }}>
         {link === "live" || link === "connecting" ? (
           <button type="button" className="btn on" onClick={disconnect}>DISCONNECT</button>
@@ -169,7 +234,7 @@ export function Terminal() {
     if (el) el.scrollTop = el.scrollHeight;
   }, [lines]);
   return (
-    <Panel title="SYSTEM TERMINAL" right={link === "offline" ? "OFFLINE" : link === "sim" ? "SIMULATION" : "ONLINE"} wide className="terminal">
+    <Panel title="SYSTEM TERMINAL" right={link === "offline" ? "OFFLINE" : link === "sim" ? "SIMULATION" : "ONLINE"} className="terminal">
       <div ref={body} aria-live="off">
         {lines.map((l) => (
           <div key={l.id} className={l.kind === "cmd" ? "t-cmd" : l.kind === "evt" ? "t-evt" : ""}>{l.kind === "cmd" ? `> ${l.text}` : l.text}</div>
@@ -239,7 +304,7 @@ function RulesEditor({ rules }: { rules: AlertRules }) {
   const c = rules.critical;
   const setCrit = (patch: Partial<AlertRules["critical"]>) => updateRules((r) => ({ ...r, critical: { ...r.critical, ...patch } }));
   return (
-    <div>
+    <div className="rules-scroll">
       <p className="note" style={{ marginBottom: "0.4rem" }}>STARTING SEVERITY PER CLASS (CLICK TO CHANGE)</p>
       <div className="chips">
         {EVENT_CATEGORIES.map((cat) => (
@@ -286,7 +351,7 @@ export function AlertsPanel() {
   const shown = alerts.filter((a) => !a.dismissed && (sev === "all" || a.severity === sev) && (cat === "all" || a.category === cat));
   const open = alerts.filter((a) => !a.dismissed && !a.acknowledged).length;
   return (
-    <Panel title="EVENTS / ALERT CONTROL" right={open ? `${open} OPEN` : ""}>
+    <Panel title="EVENTS / ALERT CONTROL" right={open ? `${open} OPEN` : ""} className="alerts-panel">
       <div className="btn-row" style={{ marginBottom: "0.5rem" }}>
         <button type="button" className={`btn ${tab === "events" ? "on" : ""}`} onClick={() => setTab("events")}>RECENT EVENTS</button>
         <button type="button" className={`btn ${tab === "rules" ? "on" : ""}`} onClick={() => setTab("rules")}>ALERT RULES</button>
@@ -305,32 +370,33 @@ export function AlertsPanel() {
               <button type="button" key={c} className={`chip ${cat === c ? "on" : ""}`} aria-pressed={cat === c} onClick={() => setCat(c)}>{c}</button>
             ))}
           </div>
-          {shown.length === 0 && <p className="note">{alerts.length ? "NO EVENTS MATCH THESE FILTERS." : "NO EVENTS RECORDED THIS SESSION."}</p>}
-          {shown.slice(0, 40).map((a) => (
-            <div key={a.id} style={evt(CATEGORY_META[a.category].color)}>
-              <button type="button" className={`evt-item ${a.acknowledged ? "acked" : ""}`} aria-expanded={detailId === a.id} onClick={() => setDetailId(detailId === a.id ? null : a.id)}>
-                <span className="muted">{clock(a.lastSeen)}</span>
-                <span style={{ color: "var(--evt)" }}>{CATEGORY_META[a.category].label}{a.count > 1 ? ` ×${a.count}` : ""}</span>
-                <span>{a.azimuth === null ? "---" : formatAzimuth(a.azimuth)}</span>
-                <span className={`sev sev-${a.severity}`}>{a.severity === "warning" ? "WARN" : a.severity === "critical" ? "CRIT" : "INFO"}</span>
-              </button>
-              {detailId === a.id && (
-                <div className="evt-detail">
-                  <AlertFields a={a} />
-                  <p className="note" style={{ margin: "0.3rem 0 0.5rem", textTransform: "none" }}>{alertContext(a)}</p>
-                  <div className="btn-row">
-                    <button type="button" className="btn" disabled={a.acknowledged} onClick={() => acknowledgeAlert(a.id)}>{a.acknowledged ? "ACKNOWLEDGED" : "ACKNOWLEDGE"}</button>
-                    <button type="button" className="btn" onClick={() => dismissAlert(a.id)}>DISMISS</button>
+          <div className="events-list">
+            {shown.length === 0 && <p className="note">{alerts.length ? "NO EVENTS MATCH THESE FILTERS." : "NO EVENTS RECORDED THIS SESSION."}</p>}
+            {shown.slice(0, 40).map((a) => (
+              <div key={a.id} style={evt(CATEGORY_META[a.category].color)}>
+                <button type="button" className={`evt-item ${a.acknowledged ? "acked" : ""}`} aria-expanded={detailId === a.id} onClick={() => setDetailId(detailId === a.id ? null : a.id)}>
+                  <span className="muted">{clock(a.lastSeen)}</span>
+                  <span style={{ color: "var(--evt)" }}>{CATEGORY_META[a.category].label}{a.count > 1 ? ` ×${a.count}` : ""}</span>
+                  <span>{a.azimuth === null ? "---" : formatAzimuth(a.azimuth)}</span>
+                  <span className={`sev sev-${a.severity}`}>{a.severity === "warning" ? "WARN" : a.severity === "critical" ? "CRIT" : "INFO"}</span>
+                </button>
+                {detailId === a.id && (
+                  <div className="evt-detail">
+                    <AlertFields a={a} />
+                    <p className="note" style={{ margin: "0.3rem 0 0.5rem", textTransform: "none" }}>{alertContext(a)}</p>
+                    <div className="btn-row">
+                      <button type="button" className="btn" disabled={a.acknowledged} onClick={() => acknowledgeAlert(a.id)}>{a.acknowledged ? "ACKNOWLEDGED" : "ACKNOWLEDGE"}</button>
+                      <button type="button" className="btn" onClick={() => dismissAlert(a.id)}>DISMISS</button>
+                      <button type="button" className="btn" onClick={() => openAlertDetails(a)}>DETAILS</button>
+                    </div>
                   </div>
-                </div>
-              )}
-            </div>
-          ))}
-          {alerts.length > 0 && (
-            <div className="btn-row" style={{ marginTop: "0.6rem" }}>
-              <button type="button" className="btn" onClick={clearAlerts}>CLEAR HISTORY</button>
-            </div>
-          )}
+                )}
+              </div>
+            ))}
+          </div>
+          <div className="btn-row" style={{ marginTop: "0.45rem" }}>
+            <button type="button" className="btn" disabled={alerts.length === 0} onClick={clearHistory}>CLEAR HISTORY</button>
+          </div>
         </>
       )}
     </Panel>
@@ -339,35 +405,154 @@ export function AlertsPanel() {
 
 // ---- floating alert --------------------------------------------------------------------------
 
-const INFO_LINGER_MS = 6000;
-
-/** Newest unacknowledged alert. INFO fades on its own; WARNING and CRITICAL wait for the operator. */
-export function AlertNotice({ now }: { now: number }) {
-  const alerts = useSonar((s) => s.tracker.alerts);
-  const a = alerts.find((x) => !x.acknowledged && !x.dismissed && (x.severity !== "info" || now - x.lastSeen < INFO_LINGER_MS));
-  if (!a) return null;
+/** Active unacknowledged alert; vanishes immediately when no event is detected. */
+export function AlertNotice() {
+  const det = useSonar((s) => s.detection);
+  const currentId = useSonar((s) => s.tracker.currentId);
+  const a = useSonar((s) => (currentId ? s.tracker.alerts.find((x) => x.id === currentId) : undefined));
+  if (!det || det.category === "silence" || !a || a.acknowledged || a.dismissed) return null;
   const meta = CATEGORY_META[a.category];
   return (
     <div className="alert" role="status" style={evt(meta.color)}>
       <div className="alert-head">
-        <span>ACOUSTIC ALERT · {a.id}</span>
+        <span>ACOUSTIC ALERT</span>
         <span className={`sev sev-${a.severity}`}>{a.severity}</span>
       </div>
-      <div className="alert-grid">
-        <Row label="EVENT:" value={meta.label + (a.count > 1 ? ` ×${a.count}` : "")} />
-        <Row label="TIME:" value={clock(a.firstSeen)} />
-        <Row label="AZIMUTH:" value={a.azimuth === null ? "N/A" : formatAzimuth(a.azimuth)} />
-        <Row label="DIR:" value={a.azimuth === null ? "UNAVAILABLE" : directionLabel(a.azimuth)} />
-        {a.confidence !== null && <Row label="CONFIDENCE:" value={pct(a.confidence)} />}
-        <Row label="DURATION:" value={secs(a.durationMs)} />
+      <div className="alert-stats">
+        <div className="alert-stat">
+          <span className="lbl">SOUND</span>
+          <span className="val" style={{ color: "var(--evt)" }}>{meta.label}</span>
+        </div>
+        <div className="alert-stat">
+          <span className="lbl">DIRECTION</span>
+          <span className="val">{a.azimuth === null ? "UNAVAILABLE" : directionLabel(a.azimuth)}</span>
+        </div>
+        <div className="alert-stat">
+          <span className="lbl">CONFIDENCE</span>
+          <span className="val">{a.confidence === null ? "N/A" : pct(a.confidence)}</span>
+        </div>
       </div>
-      <p className="note" style={{ margin: "0.2rem 0 0.5rem", textTransform: "none" }}>
-        {alertContext(a)} A detection alone does not confirm an emergency.
-      </p>
-      <div className="btn-row">
-        <button type="button" className="btn" onClick={() => acknowledgeAlert(a.id)}>ACKNOWLEDGE</button>
-        <button type="button" className="btn" onClick={() => dismissAlert(a.id)}>DISMISS</button>
-        <button type="button" className="btn" onClick={() => { setPanelsHidden(false); setDetailId(a.id); }}>DETAILS</button>
+      <div className="alert-foot">
+        <span className="note alert-note">TIME: {clock(a.firstSeen)}</span>
+        <div className="btn-row alert-actions">
+          <button type="button" className="btn" onClick={() => acknowledgeAlert(a.id)}>ACKNOWLEDGE</button>
+          <button type="button" className="btn" onClick={() => dismissAlert(a.id)}>DISMISS</button>
+          <button type="button" className="btn" onClick={() => openAlertDetails(a)}>DETAILS</button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/** Centered modal popup showing full telemetry and classification values for an active detection or alert. */
+export function EventDetailsModal() {
+  const modal = useSonar((s) => s.detailModal);
+  const liveDet = useSonar((s) => s.detection);
+  const alerts = useSonar((s) => s.tracker.alerts);
+  const currentId = useSonar((s) => s.tracker.currentId);
+  const lowLocAt = useSonar((s) => s.settings.lowLocThreshold);
+
+  useEffect(() => {
+    if (!modal) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") closeDetailModal();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [modal]);
+
+  if (!modal) return null;
+
+  const isLive = modal.kind === "live";
+  const det = isLive && liveDet && liveDet.category !== "silence" ? liveDet : isLive ? modal.detection : null;
+  const linkedAlert = isLive
+    ? alerts.find((a) => a.id === (liveDet && liveDet.category !== "silence" ? currentId : modal.alertId))
+    : (alerts.find((a) => a.id === modal.alert.id) ?? modal.alert);
+
+  const category = det ? det.category : (linkedAlert?.category ?? "unknown");
+  const meta = CATEGORY_META[category];
+  const confidence = det ? det.confidence : (linkedAlert?.confidence ?? null);
+  const azimuth = det ? det.azimuth : (linkedAlert?.azimuth ?? null);
+  const uncertainty = det ? det.uncertainty : null;
+  const locQuality = det ? det.locQuality : null;
+  const intensityDb = det ? det.intensityDb : (linkedAlert?.intensityDb ?? null);
+  const spikeRate = det ? det.spikeRate : null;
+  const durationMs = linkedAlert ? linkedAlert.durationMs : det?.durationMs ?? null;
+  const lowLoc = locQuality !== null && locQuality < lowLocAt;
+  const contextText = linkedAlert ? alertContext(linkedAlert) : meta.context;
+
+  return (
+    <div className="modal-backdrop" onClick={closeDetailModal}>
+      <div
+        className="modal-card"
+        role="dialog"
+        aria-modal="true"
+        aria-label="Acoustic event details"
+        style={evt(meta.color)}
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="modal-head">
+          <span>{linkedAlert ? `EVENT DETAILS · ${linkedAlert.id}` : "EVENT DETAILS"}</span>
+          <div style={{ display: "flex", alignItems: "center", gap: "0.5rem" }}>
+            {linkedAlert && <span className={`sev sev-${linkedAlert.severity}`}>{linkedAlert.severity}</span>}
+            <button type="button" className="btn modal-close" onClick={closeDetailModal}>CLOSE</button>
+          </div>
+        </div>
+
+        <div className="headline">
+          {meta.headline}
+          {meta.note && <span className="muted"> — {meta.note}</span>}
+        </div>
+        <div className="bar" role="img" aria-label="Classification confidence">
+          <div style={{ width: confidence === null ? "0%" : pct(confidence) }} />
+        </div>
+
+        <div className="modal-grid">
+          <Row label="EVENT CLASS:" value={meta.label + (det?.thresholded ? " (BELOW THRESHOLD)" : "")} />
+          <Row label="CONFIDENCE:" value={confidence === null ? "NOT REPORTED" : pct(confidence)} />
+          <Row label="AZIMUTH:" value={azimuth === null ? "UNAVAILABLE" : formatAzimuth(azimuth)} />
+          <Row label="DIRECTION:" value={azimuth === null ? "UNAVAILABLE" : directionLabel(azimuth)} />
+          <Row label="UNCERTAINTY:" value={uncertainty === null ? "--" : `±${Math.round(uncertainty)}°`} />
+          <Row label="LOC. QUALITY:" value={locQuality === null ? "--" : pct(locQuality)} />
+          <Row label="DURATION:" value={durationMs === null ? "--" : secs(durationMs)} />
+          <Row label="INTENSITY:" value={intensityDb === null ? "--" : `${intensityDb.toFixed(1)} DBFS`} />
+          <Row label="SNN SPIKE RATE:" value={spikeRate === null ? "--" : `${spikeRate.toFixed(1)} HZ`} />
+          {linkedAlert && <Row label="DETECTED:" value={clock(linkedAlert.firstSeen)} />}
+          {linkedAlert && linkedAlert.count > 1 && <Row label="OCCURRENCES:" value={`×${linkedAlert.count}`} />}
+        </div>
+
+        {lowLoc && azimuth !== null && <p className="note hi" style={{ marginTop: "0.35rem" }}>LOW LOCALIZATION CONFIDENCE</p>}
+        {contextText && (
+          <p className="note" style={{ marginTop: "0.45rem", textTransform: "none" }}>
+            {contextText} A detection alone does not confirm an emergency.
+          </p>
+        )}
+
+        <div className="btn-row" style={{ marginTop: "0.75rem" }}>
+          {linkedAlert && (
+            <>
+              <button
+                type="button"
+                className="btn"
+                disabled={linkedAlert.acknowledged}
+                onClick={() => acknowledgeAlert(linkedAlert.id)}
+              >
+                {linkedAlert.acknowledged ? "ACKNOWLEDGED" : "ACKNOWLEDGE"}
+              </button>
+              <button
+                type="button"
+                className="btn"
+                onClick={() => {
+                  dismissAlert(linkedAlert.id);
+                  closeDetailModal();
+                }}
+              >
+                DISMISS
+              </button>
+            </>
+          )}
+          <button type="button" className="btn on" onClick={closeDetailModal}>CLOSE</button>
+        </div>
       </div>
     </div>
   );

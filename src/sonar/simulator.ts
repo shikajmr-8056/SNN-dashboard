@@ -1,5 +1,5 @@
 import { lerpAngle } from "./angles";
-import { DEFAULT_HARDWARE } from "./hardware";
+import { DEFAULT_HARDWARE, rotateXZ } from "./hardware";
 import type { DataSource, LinkHandlers } from "./link";
 import type { Category } from "./types";
 
@@ -97,7 +97,8 @@ export class SimulatorSource implements DataSource {
       const mics = DEFAULT_HARDWARE.mics.map((m) => {
         if (az === null) return level * (0.9 + Math.random() * 0.05);
         const a = (az * Math.PI) / 180;
-        const toward = (m.x * Math.sin(a) + -m.z * Math.cos(a)) / 45;
+        const [mx, mz] = rotateXZ(m.x, m.z, DEFAULT_HARDWARE.rotationDeg);
+        const toward = (mx * Math.sin(a) + -mz * Math.cos(a)) / 45;
         return Math.max(0, Math.min(1, level * (0.85 + 0.15 * toward)));
       });
       h.onMessage({

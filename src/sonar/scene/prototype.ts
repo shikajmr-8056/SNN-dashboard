@@ -1,5 +1,5 @@
 import * as THREE from "three";
-import type { HardwareGeometry } from "../hardware";
+import { rotateXZ, type HardwareGeometry } from "../hardware";
 
 /**
  * Hologram of the physical prototype, built from HardwareGeometry (mm), so changing board size
@@ -15,18 +15,22 @@ export interface PrototypeModel {
   /** Scene-unit positions of the mic ports, in channel order. */
   micPositions: THREE.Vector3[];
   line: THREE.LineBasicMaterial;
+  dim: THREE.LineBasicMaterial;
+  fill: THREE.MeshBasicMaterial;
+  pointsMats: THREE.PointsMaterial[];
 }
 
 const PICO = { w: 51, d: 21, t: 1 };
 const MIC_DIA = 14;
 const PITCH = 2.54;
 
-export function buildPrototype(hw: HardwareGeometry, color: number): PrototypeModel {
+export function buildPrototype(hw: HardwareGeometry, color: number, dimColor = 0xffb3ab): PrototypeModel {
   const s = 1 / hw.mmPerUnit;
   const group = new THREE.Group();
   const line = new THREE.LineBasicMaterial({ color, transparent: true, opacity: 0.9, blending: THREE.AdditiveBlending, depthWrite: false });
-  const dim = new THREE.LineBasicMaterial({ color: 0xffb3ab, transparent: true, opacity: 0.38, blending: THREE.AdditiveBlending, depthWrite: false });
+  const dim = new THREE.LineBasicMaterial({ color: dimColor, transparent: true, opacity: 0.38, blending: THREE.AdditiveBlending, depthWrite: false });
   const fill = new THREE.MeshBasicMaterial({ color, transparent: true, opacity: 0.05, blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide });
+  const pointsMats: THREE.PointsMaterial[] = [];
 
   /** Box in mm: centre (x, y, z), size (w, h, d). */
   const box = (x: number, y: number, z: number, w: number, h: number, d: number, mat = line, solid = false) => {
@@ -48,7 +52,9 @@ export function buildPrototype(hw: HardwareGeometry, color: number): PrototypeMo
   const dots = (pts: number[], size: number, opacity: number) => {
     const g = new THREE.BufferGeometry();
     g.setAttribute("position", new THREE.Float32BufferAttribute(pts.map((v) => v * s), 3));
-    group.add(new THREE.Points(g, new THREE.PointsMaterial({ color, size, sizeAttenuation: false, transparent: true, opacity, blending: THREE.AdditiveBlending, depthWrite: false })));
+    const mat = new THREE.PointsMaterial({ color, size, sizeAttenuation: false, transparent: true, opacity, blending: THREE.AdditiveBlending, depthWrite: false });
+    pointsMats.push(mat);
+    group.add(new THREE.Points(g, mat));
   };
 
   // Perfboard with its hole grid.
@@ -147,5 +153,14 @@ export function buildPrototype(hw: HardwareGeometry, color: number): PrototypeMo
   });
   segments(traces, dim);
 
-  return { group, micGlows, micPositions, line };
+  const rotDeg = hw.rotationDeg ?? 0;
+  if (rotDeg !== 0) {
+    group.rotation.y = -(rotDeg * Math.PI) / 180;
+    for (const p of micPositions) {
+      const [rx, rz] = rotateXZ(p.x, p.z, rotDeg);
+      p.set(rx, p.y, rz);
+    }
+  }
+
+  return { group, micGlows, micPositions, line, dim, fill, pointsMats };
 }

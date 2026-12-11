@@ -1,8 +1,8 @@
 import { useEffect, useRef } from "react";
 import { live, SPECTRUM_BINS, WAVEFORM_POINTS } from "@/sonar/live";
+import { getState } from "@/sonar/store";
+import { getTheme } from "@/sonar/themes";
 
-const ACCENT = "rgba(255, 78, 66, 0.85)";
-const GRID = "rgba(255, 78, 66, 0.2)";
 const FONT = '10px "TheGoodMonolith", ui-monospace, monospace';
 
 function useCanvasLoop(draw: (ctx: CanvasRenderingContext2D, w: number, h: number) => void) {
@@ -45,8 +45,9 @@ function emptyNote(ctx: CanvasRenderingContext2D, w: number, h: number, text: st
 /** Time-domain trace, drawn only from waveform samples the backend sends. */
 export function Waveform() {
   const ref = useCanvasLoop((ctx, w, h) => {
+    const { accentRgba, gridRgba } = getTheme(getState().settings.theme).canvas;
     if (!fresh() || !live.hasWaveform) {
-      ctx.strokeStyle = GRID;
+      ctx.strokeStyle = gridRgba;
       ctx.beginPath();
       ctx.moveTo(0, h / 2);
       ctx.lineTo(w, h / 2);
@@ -54,7 +55,7 @@ export function Waveform() {
       emptyNote(ctx, w, h - 16, "NO WAVEFORM DATA");
       return;
     }
-    ctx.strokeStyle = ACCENT;
+    ctx.strokeStyle = accentRgba;
     ctx.lineWidth = 1.5;
     ctx.beginPath();
     for (let i = 0; i < WAVEFORM_POINTS; i++) {
@@ -72,16 +73,19 @@ export function Waveform() {
 export function Spectrum() {
   const smooth = useRef(new Float32Array(SPECTRUM_BINS));
   const ref = useCanvasLoop((ctx, w, h) => {
+    const { gridRgba, labelRgba, spectrumHueRange } = getTheme(getState().settings.theme).canvas;
+    const [hueStart, hueEnd] = spectrumHueRange;
     const ok = fresh() && live.hasSpectrum;
     const bw = w / SPECTRUM_BINS;
     for (let i = 0; i < SPECTRUM_BINS; i++) {
       const target = ok ? Math.min(1, (live.spectrum[i] ?? 0) * live.sensitivity) : 0;
       const v = (smooth.current[i] ?? 0) + (target - (smooth.current[i] ?? 0)) * 0.35;
       smooth.current[i] = v;
-      ctx.fillStyle = `hsl(${(i / SPECTRUM_BINS) * 24}, 100%, 50%)`;
+      const hue = hueStart + (i / SPECTRUM_BINS) * (hueEnd - hueStart);
+      ctx.fillStyle = `hsl(${hue}, 100%, 50%)`;
       ctx.fillRect(i * bw, h - v * h, bw - 1, v * h);
     }
-    ctx.strokeStyle = GRID;
+    ctx.strokeStyle = gridRgba;
     ctx.lineWidth = 1;
     ctx.beginPath();
     for (let i = 0; i <= 4; i++) {
@@ -97,7 +101,7 @@ export function Spectrum() {
     ctx.stroke();
     if (!ok) return emptyNote(ctx, w, h, "NO SPECTRUM DATA");
     if (live.sampleRate) {
-      ctx.fillStyle = "rgba(255, 78, 66, 0.8)";
+      ctx.fillStyle = labelRgba;
       ctx.font = FONT;
       const nyq = live.sampleRate / 2;
       for (let i = 0; i <= 4; i++) {
@@ -114,7 +118,9 @@ export function Spectrum() {
 export function MicMeters({ ids }: { ids: string[] }) {
   const fills = useRef<(HTMLDivElement | null)[]>([]);
   const values = useRef<(HTMLSpanElement | null)[]>([]);
+  const smooth = useRef(new Float32Array(ids.length));
   useEffect(() => {
+    if (smooth.current.length !== ids.length) smooth.current = new Float32Array(ids.length);
     let raf = 0;
     let n = 0;
     const loop = () => {
@@ -123,7 +129,9 @@ export function MicMeters({ ids }: { ids: string[] }) {
       n++;
       ids.forEach((_, i) => {
         const has = ok && i < live.micCount;
-        const v = has ? Math.min(1, (live.mics[i] ?? 0) * live.sensitivity) : 0;
+        const target = has ? Math.min(1, (live.mics[i] ?? 0) * live.sensitivity) : 0;
+        const v = (smooth.current[i] ?? 0) + (target - (smooth.current[i] ?? 0)) * 0.35;
+        smooth.current[i] = v;
         const fill = fills.current[i];
         if (fill) fill.style.transform = `scaleX(${v.toFixed(3)})`;
         const val = values.current[i];
